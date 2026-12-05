@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: remote-296-relay
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python render_start.py
+    healthCheckPath: /health
+    disk:
+      name: remote-296-relay-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: RENDER_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: DATABASE_PATH
+        value: /var/data/remote296_relay.db
+      - key: HEARTBEAT_INTERVAL
+        value: "20"
+      - key: HEARTBEAT_TIMEOUT
+        value: "60"
+      - key: PAIRING_CODE_TTL
+        value: "120"
+      - key: PAIRING_MAX_ATTEMPTS
+        value: "5"
+      - key: MAX_MESSAGE_BYTES
+        value: "65536"
+      - key: RENDER_AUTH_REQUIRED
+        value: "true"
