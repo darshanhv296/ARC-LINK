@@ -88,6 +88,9 @@ class RelayConfig:
     send_queue_maxsize: int = _env_int(
         "SEND_QUEUE_MAXSIZE", 128, minimum=16, maximum=4096
     )
+    temp_connection_ttl_sec: int = _env_int(
+        "TEMP_CONNECTION_TTL_SEC", 300, minimum=10, maximum=3600
+    )
 
     @classmethod
     def from_env(cls) -> "RelayConfig":
@@ -104,8 +107,15 @@ class RelayConfig:
                 "MAX_MESSAGE_BYTES", 65536, minimum=1024, maximum=1048576
             ),
             render_auth_required=_env_bool("RENDER_AUTH_REQUIRED", True),
+            auth_clock_skew_sec=_env_int("AUTH_CLOCK_SKEW_SEC", 120, minimum=10),
+            rate_limit_window_sec=_env_int("RATE_LIMIT_WINDOW_SEC", 10, minimum=1),
+            rate_limit_max_msgs=_env_int("RATE_LIMIT_MAX_MSGS", 120, minimum=10),
+            pairing_fail_cooldown_sec=_env_int("PAIRING_FAIL_COOLDOWN_SEC", 60, minimum=5),
             send_queue_maxsize=_env_int(
                 "SEND_QUEUE_MAXSIZE", 128, minimum=16, maximum=4096
+            ),
+            temp_connection_ttl_sec=_env_int(
+                "TEMP_CONNECTION_TTL_SEC", 300, minimum=10, maximum=3600
             ),
         )
 
@@ -520,6 +530,36 @@ class UnpairDeviceMessage(StrictModel):
     apk_id: str | None = Field(default=None, min_length=3, max_length=64)
 
 
+class FirstConnectionPairingRequestMessage(StrictModel):
+    type: Literal["first_connection_pairing_request"]
+    request_id: str = Field(min_length=1, max_length=128)
+    pc_id: str = Field(min_length=3, max_length=64)
+    apk_id: str = Field(min_length=3, max_length=64)
+    apk_name: str = Field(default="", max_length=128)
+    apk_public_key: str = Field(min_length=40, max_length=64)
+    nonce: str = Field(min_length=8, max_length=128)
+    timestamp: int
+    signature: str = Field(min_length=80, max_length=128)
+    rotating_credential_proof: str | None = Field(default=None, max_length=256)
+
+
+class FirstConnectionPairingAuthorizedMessage(StrictModel):
+    type: Literal["first_connection_pairing_authorized"]
+    request_id: str = Field(min_length=1, max_length=128)
+    apk_id: str = Field(min_length=3, max_length=64)
+    pc_device_id: str = Field(min_length=3, max_length=64)
+    pc_public_key: str = Field(min_length=40, max_length=64)
+    status: Literal["authorized"]
+
+
+class FirstConnectionPairingRejectedMessage(StrictModel):
+    type: Literal["first_connection_pairing_rejected"]
+    request_id: str = Field(min_length=1, max_length=128)
+    apk_id: str = Field(min_length=3, max_length=64)
+    pc_device_id: str = Field(min_length=3, max_length=64)
+    reason: str = Field(min_length=1, max_length=256)
+
+
 # ---------------------------------------------------------------------------
 # In-Memory Connection & Relay State
 # ---------------------------------------------------------------------------
@@ -544,6 +584,8 @@ class ConnectionContext:
     msg_timestamps: deque[float] = field(default_factory=deque)
     closing: bool = False
     disconnect_task: asyncio.Task[None] | None = None
+    temp_connection_id: str = ""
+    temp_expires_at: float = 0.0
 
 
 @dataclass
@@ -560,6 +602,18 @@ class PairingChallenge:
     used: bool = False
 
 
+@dataclass
+class PendingFirstConnectionPairing:
+    request_id: str
+    pc_id: str
+    apk_id: str
+    apk_name: str
+    apk_public_key: str
+    apk_ctx: ConnectionContext
+    created_at: float
+    expires_at: float
+
+
 class RelayManager:
     """In-memory connection registry, pairing challenges, and active routing."""
 
@@ -572,6 +626,7 @@ class RelayManager:
         self.storage = storage
         self._lock = asyncio.Lock()
         self.connections: set[ConnectionContext] = set()
+        self.temp_connections: dict[str, ConnectionContext] = {}
         self.pcs: dict[str, ConnectionContext] = {}
         self.apks: dict[str, ConnectionContext] = {}
         # Active controller mapping: pc_id -> apk_id
@@ -580,6 +635,8 @@ class RelayManager:
         self.pending_connects: dict[str, str] = {}
         # Pairing challenges keyed by normalized code
         self.pairing_by_code: dict[str, PairingChallenge] = {}
+        # Pending Android-initiated first-connection pairing requests keyed by (pc_id, request_id)
+        self.pending_first_pairings: dict[tuple[str, str], PendingFirstConnectionPairing] = {}
         # Rate-limit failed pairing attempts per APK device_id
         self.pairing_failures: dict[str, deque[float]] = defaultdict(deque)
         self._watchdog_task: asyncio.Task[None] | None = None
@@ -609,21 +666,33 @@ class RelayManager:
     async def sweep_stale_connections(self) -> None:
         now = self.now()
         stale: list[ConnectionContext] = []
+        expired_temp: list[ConnectionContext] = []
         async with self._lock:
             for ctx in list(self.connections):
                 if now - ctx.last_seen > self.config.heartbeat_timeout:
                     stale.append(ctx)
+                elif (
+                    not ctx.authenticated
+                    and ctx.temp_expires_at > 0
+                    and now >= ctx.temp_expires_at
+                ):
+                    expired_temp.append(ctx)
             # Also prune expired pairing challenges
             expired_codes = [
                 k for k, ch in self.pairing_by_code.items() if now >= ch.expires_at
             ]
             for k in expired_codes:
                 self.pairing_by_code.pop(k, None)
+            expired_fp = [
+                k for k, fp in self.pending_first_pairings.items() if now >= fp.expires_at
+            ]
+            for k in expired_fp:
+                self.pending_first_pairings.pop(k, None)
 
         for ctx in stale:
             logger.info(
                 "Heartbeat timeout for device=%s; closing connection",
-                ctx.device_id or "unauthenticated",
+                ctx.device_id or ctx.temp_connection_id or "unauthenticated",
             )
             await self.send_json(
                 ctx,
@@ -635,6 +704,22 @@ class RelayManager:
             )
             await asyncio.sleep(0.05)
             await self._close_connection(ctx, reason="heartbeat_timeout", code=4008)
+
+        for ctx in expired_temp:
+            logger.info(
+                "Temporary connection expired for conn=%s; closing connection",
+                ctx.temp_connection_id or "unauthenticated",
+            )
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "temp_connection_expired",
+                    "message": "Temporary connection expired before device registration.",
+                },
+            )
+            await asyncio.sleep(0.05)
+            await self._close_connection(ctx, reason="temp_connection_expired", code=4008)
 
     async def send_json(self, ctx: ConnectionContext, payload: dict[str, Any]) -> None:
         if ctx.closing:
@@ -771,21 +856,28 @@ class RelayManager:
     async def handle_connect(self, websocket: WebSocket) -> ConnectionContext:
         await websocket.accept()
         now = self.now()
+        temp_id = f"temp_{secrets.token_hex(12)}"
+        temp_expires_at = now + self.config.temp_connection_ttl_sec
         ctx = ConnectionContext(
             websocket=websocket,
             auth_nonce=base64.b64encode(secrets.token_bytes(32)).decode("ascii"),
             connected_at=now,
             last_seen=now,
             send_queue=asyncio.Queue(maxsize=self.config.send_queue_maxsize),
+            temp_connection_id=temp_id,
+            temp_expires_at=temp_expires_at,
         )
         ctx.sender_task = asyncio.create_task(self.sender_worker(ctx))
         async with self._lock:
             self.connections.add(ctx)
+            self.temp_connections[temp_id] = ctx
         await self.send_json(
             ctx,
             {
                 "type": "auth_challenge",
                 "nonce": ctx.auth_nonce,
+                "connection_id": ctx.temp_connection_id,
+                "connection_expires_at": int(ctx.temp_expires_at),
                 "server_time": int(now),
                 "heartbeat_interval": self.config.heartbeat_interval,
                 "heartbeat_timeout": self.config.heartbeat_timeout,
@@ -804,6 +896,15 @@ class RelayManager:
         async with self._lock:
             if ctx in self.connections:
                 self.connections.remove(ctx)
+            if ctx.temp_connection_id:
+                self.temp_connections.pop(ctx.temp_connection_id, None)
+            stale_fp = [
+                k
+                for k, fp in self.pending_first_pairings.items()
+                if fp.apk_ctx is ctx or (ctx.device_type == "pc" and fp.pc_id == ctx.device_id)
+            ]
+            for k in stale_fp:
+                self.pending_first_pairings.pop(k, None)
 
             if ctx.device_type == "pc" and ctx.device_id:
                 if self.pcs.get(ctx.device_id) is ctx:
@@ -927,8 +1028,14 @@ class RelayManager:
 
         msg_type = data["type"]
 
-        # Unauthenticated connections may only register or heartbeat
-        if not ctx.authenticated and msg_type not in {"register_pc", "register_apk", "heartbeat"}:
+        # Unauthenticated temporary connections may only register, heartbeat, discover PCs, or request first-connection pairing
+        if not ctx.authenticated and msg_type not in {
+            "register_pc",
+            "register_apk",
+            "heartbeat",
+            "subscribe_devices",
+            "first_connection_pairing_request",
+        }:
             await self.send_json(
                 ctx,
                 {
@@ -944,6 +1051,9 @@ class RelayManager:
             "register_apk": self._on_register_apk,
             "pairing_request": self._on_pairing_request,
             "pairing_complete": self._on_pairing_complete,
+            "first_connection_pairing_request": self._on_first_connection_pairing_request,
+            "first_connection_pairing_authorized": self._on_first_connection_pairing_authorized,
+            "first_connection_pairing_rejected": self._on_first_connection_pairing_rejected,
             "subscribe_devices": self._on_subscribe_devices,
             "device_status": self._on_device_status,
             "select_device": self._on_select_device,
@@ -1023,6 +1133,17 @@ class RelayManager:
         return True, "ok"
 
     async def _on_register_pc(self, ctx: ConnectionContext, data: dict[str, Any]) -> bool:
+        if ctx.authenticated and ctx.device_type != "pc":
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "device_type_mismatch",
+                    "message": "Authenticated APK connection cannot register as a PC.",
+                },
+            )
+            return False
+
         try:
             msg = _validate_model(RegisterPCMessage, data)
         except ValidationError as exc:
@@ -1055,6 +1176,8 @@ class RelayManager:
         old_ctx: ConnectionContext | None = None
         async with self._lock:
             old_ctx = self.pcs.get(msg.device_id)
+            if ctx.temp_connection_id:
+                self.temp_connections.pop(ctx.temp_connection_id, None)
             ctx.authenticated = True
             ctx.device_id = msg.device_id
             ctx.device_type = "pc"
@@ -1089,6 +1212,17 @@ class RelayManager:
         return True
 
     async def _on_register_apk(self, ctx: ConnectionContext, data: dict[str, Any]) -> bool:
+        if ctx.authenticated and ctx.device_type != "apk":
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "device_type_mismatch",
+                    "message": "Authenticated PC connection cannot register as an APK.",
+                },
+            )
+            return False
+
         try:
             msg = _validate_model(RegisterAPKMessage, data)
         except ValidationError as exc:
@@ -1121,6 +1255,8 @@ class RelayManager:
         old_ctx: ConnectionContext | None = None
         async with self._lock:
             old_ctx = self.apks.get(msg.device_id)
+            if ctx.temp_connection_id:
+                self.temp_connections.pop(ctx.temp_connection_id, None)
             ctx.authenticated = True
             ctx.device_id = msg.device_id
             ctx.device_type = "apk"
@@ -1360,7 +1496,7 @@ class RelayManager:
         return True
 
     async def _on_subscribe_devices(self, ctx: ConnectionContext, data: dict[str, Any]) -> bool:
-        if ctx.device_type != "apk":
+        if ctx.authenticated and ctx.device_type != "apk":
             await self.send_json(
                 ctx,
                 {
@@ -1378,7 +1514,375 @@ class RelayManager:
             )
             return True
 
-        await self.send_device_list_to_apk(ctx)
+        if ctx.authenticated:
+            await self.send_device_list_to_apk(ctx)
+        else:
+            # Unregistered temporary Android connection: expose only currently connected, authenticated PCs
+            devices: list[dict[str, Any]] = []
+            async with self._lock:
+                online_pcs = list(self.pcs.values())
+            for pc_ctx in online_pcs:
+                if not pc_ctx.authenticated or not pc_ctx.device_id:
+                    continue
+                pc_rec = self.storage.get_device(pc_ctx.device_id)
+                if pc_rec is None or pc_rec.revoked:
+                    continue
+                devices.append(self.compute_pc_status_payload(pc_rec))
+            devices.sort(key=lambda d: (str(d.get("device_name", "")), str(d.get("device_id", ""))))
+            await self.send_json(ctx, {"type": "device_list", "devices": devices})
+        return True
+
+    async def _on_first_connection_pairing_request(
+        self, ctx: ConnectionContext, data: dict[str, Any]
+    ) -> bool:
+        if ctx.device_type == "pc":
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "forbidden",
+                    "message": "PC agents cannot submit first_connection_pairing_request.",
+                },
+            )
+            return True
+
+        try:
+            msg = _validate_model(FirstConnectionPairingRequestMessage, data)
+        except ValidationError as exc:
+            await self.send_json(
+                ctx, {"type": "error", "code": "invalid_schema", "message": str(exc)}
+            )
+            return True
+
+        req_id = msg.request_id.strip()
+        pc_id = msg.pc_id.strip()
+        apk_id = msg.apk_id.strip()
+        apk_name = msg.apk_name.strip() or apk_id
+        apk_pub = msg.apk_public_key.strip()
+
+        if not DEVICE_ID_RE.match(pc_id) or not DEVICE_ID_RE.match(apk_id):
+            await self.send_json(
+                ctx,
+                {
+                    "type": "first_connection_pairing_rejected",
+                    "request_id": req_id,
+                    "apk_id": apk_id,
+                    "pc_device_id": pc_id,
+                    "reason": "invalid_device_id",
+                },
+            )
+            return True
+
+        try:
+            decode_b64_exact(apk_pub, 32)
+        except ValueError:
+            await self.send_json(
+                ctx,
+                {
+                    "type": "first_connection_pairing_rejected",
+                    "request_id": req_id,
+                    "apk_id": apk_id,
+                    "pc_device_id": pc_id,
+                    "reason": "invalid_public_key",
+                },
+            )
+            return True
+
+        if ctx.authenticated and ctx.device_id != apk_id:
+            await self.send_json(
+                ctx,
+                {
+                    "type": "first_connection_pairing_rejected",
+                    "request_id": req_id,
+                    "apk_id": apk_id,
+                    "pc_device_id": pc_id,
+                    "reason": "apk_id_mismatch",
+                },
+            )
+            return True
+
+        existing = self.storage.get_device(apk_id)
+        if existing is not None:
+            if existing.revoked:
+                reason = "device_revoked"
+            elif existing.device_type != "apk":
+                reason = "device_type_mismatch"
+            elif not hmac.compare_digest(existing.public_key, apk_pub):
+                reason = "public_key_mismatch"
+            else:
+                reason = ""
+            if reason:
+                await self.send_json(
+                    ctx,
+                    {
+                        "type": "first_connection_pairing_rejected",
+                        "request_id": req_id,
+                        "apk_id": apk_id,
+                        "pc_device_id": pc_id,
+                        "reason": reason,
+                    },
+                )
+                return True
+
+        now = self.now()
+        async with self._lock:
+            pc_ctx = self.pcs.get(pc_id)
+            pc_rec = self.storage.get_device(pc_id)
+            if pc_ctx is None or not pc_ctx.authenticated or pc_rec is None or pc_rec.revoked:
+                await self.send_json(
+                    ctx,
+                    {
+                        "type": "first_connection_pairing_rejected",
+                        "request_id": req_id,
+                        "apk_id": apk_id,
+                        "pc_device_id": pc_id,
+                        "reason": "pc_offline_or_unknown",
+                    },
+                )
+                return True
+
+            key = (pc_id, req_id)
+            existing_fp = self.pending_first_pairings.get(key)
+            if existing_fp is not None and now < existing_fp.expires_at:
+                await self.send_json(
+                    ctx,
+                    {
+                        "type": "first_connection_pairing_rejected",
+                        "request_id": req_id,
+                        "apk_id": apk_id,
+                        "pc_device_id": pc_id,
+                        "reason": "duplicate_request_id",
+                    },
+                )
+                return True
+
+            self.pending_first_pairings[key] = PendingFirstConnectionPairing(
+                request_id=req_id,
+                pc_id=pc_id,
+                apk_id=apk_id,
+                apk_name=apk_name,
+                apk_public_key=apk_pub,
+                apk_ctx=ctx,
+                created_at=now,
+                expires_at=now + self.config.pairing_code_ttl,
+            )
+
+        forward: dict[str, Any] = {
+            "type": "first_connection_pairing_request",
+            "request_id": req_id,
+            "pc_id": pc_id,
+            "apk_id": apk_id,
+            "apk_name": apk_name,
+            "apk_public_key": apk_pub,
+            "nonce": msg.nonce,
+            "timestamp": msg.timestamp,
+            "signature": msg.signature,
+        }
+        if msg.rotating_credential_proof is not None:
+            forward["rotating_credential_proof"] = msg.rotating_credential_proof
+        await self.send_json(pc_ctx, forward)
+        return True
+
+    async def _on_first_connection_pairing_authorized(
+        self, ctx: ConnectionContext, data: dict[str, Any]
+    ) -> bool:
+        if (
+            not ctx.authenticated
+            or ctx.device_type != "pc"
+            or not ctx.device_id
+            or not ctx.public_key
+        ):
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "forbidden",
+                    "message": "Only authenticated PC agents can authorize first-connection pairing.",
+                },
+            )
+            return True
+
+        try:
+            msg = _validate_model(FirstConnectionPairingAuthorizedMessage, data)
+        except ValidationError as exc:
+            await self.send_json(
+                ctx, {"type": "error", "code": "invalid_schema", "message": str(exc)}
+            )
+            return True
+
+        if msg.pc_device_id != ctx.device_id:
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "forbidden",
+                    "message": "PC cannot authorize pairing for another PC device_id.",
+                },
+            )
+            return True
+
+        pc_pub_supplied = msg.pc_public_key.strip()
+        try:
+            decode_b64_exact(pc_pub_supplied, 32)
+        except ValueError:
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "invalid_public_key",
+                    "message": "Invalid PC public key.",
+                },
+            )
+            return True
+
+        if not hmac.compare_digest(pc_pub_supplied, ctx.public_key):
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "pc_public_key_mismatch",
+                    "message": "Supplied pc_public_key does not match authenticated PC public key.",
+                },
+            )
+            return True
+
+        now = self.now()
+        old_apk_ctx: ConnectionContext | None = None
+        trusted_pc_pub = ctx.public_key
+        async with self._lock:
+            pending = self.pending_first_pairings.pop((ctx.device_id, msg.request_id), None)
+            if (
+                pending is None
+                or pending.pc_id != ctx.device_id
+                or pending.apk_id != msg.apk_id
+                or now >= pending.expires_at
+                or self.pcs.get(ctx.device_id) is not ctx
+                or ctx.closing
+            ):
+                await self.send_json(
+                    ctx,
+                    {
+                        "type": "error",
+                        "code": "no_matching_pairing_request",
+                        "message": "No matching active first_connection_pairing_request.",
+                    },
+                )
+                return True
+
+            apk_ctx = pending.apk_ctx
+            if (
+                apk_ctx.closing
+                or apk_ctx not in self.connections
+                or apk_ctx.authenticated
+                or not apk_ctx.temp_connection_id
+                or self.temp_connections.get(apk_ctx.temp_connection_id) is not apk_ctx
+            ):
+                await self.send_json(
+                    ctx,
+                    {
+                        "type": "error",
+                        "code": "apk_unavailable_or_already_authenticated",
+                        "message": "Originating Android connection is closed or already authenticated.",
+                    },
+                )
+                return True
+
+            old_apk_ctx = self.apks.get(pending.apk_id)
+            self.temp_connections.pop(apk_ctx.temp_connection_id, None)
+            apk_ctx.authenticated = True
+            apk_ctx.device_id = pending.apk_id
+            apk_ctx.device_type = "apk"
+            apk_ctx.device_name = pending.apk_name
+            apk_ctx.public_key = pending.apk_public_key
+            self.apks[pending.apk_id] = apk_ctx
+
+        if old_apk_ctx is not None and old_apk_ctx is not apk_ctx:
+            try:
+                await old_apk_ctx.websocket.close(code=4009, reason="replaced_by_new_connection")
+            except Exception:
+                pass
+            await self.handle_disconnect(old_apk_ctx, reason="replaced_by_new_connection")
+
+        self.storage.upsert_device(
+            device_id=pending.apk_id,
+            device_type="apk",
+            public_key=pending.apk_public_key,
+            device_name=pending.apk_name,
+            now=int(now),
+        )
+        self.storage.create_pairing(ctx.device_id, pending.apk_id, int(now))
+
+        await self.send_json(
+            apk_ctx,
+            {
+                "type": "first_connection_pairing_authorized",
+                "request_id": msg.request_id,
+                "apk_id": pending.apk_id,
+                "pc_device_id": ctx.device_id,
+                "pc_public_key": trusted_pc_pub,
+                "status": "authorized",
+            },
+        )
+        await self.send_device_list_to_apk(apk_ctx)
+        return True
+
+    async def _on_first_connection_pairing_rejected(
+        self, ctx: ConnectionContext, data: dict[str, Any]
+    ) -> bool:
+        if ctx.device_type != "pc" or not ctx.device_id:
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "forbidden",
+                    "message": "Only authenticated PC agents can reject first-connection pairing.",
+                },
+            )
+            return True
+
+        try:
+            msg = _validate_model(FirstConnectionPairingRejectedMessage, data)
+        except ValidationError as exc:
+            await self.send_json(
+                ctx, {"type": "error", "code": "invalid_schema", "message": str(exc)}
+            )
+            return True
+
+        if msg.pc_device_id != ctx.device_id:
+            await self.send_json(
+                ctx,
+                {
+                    "type": "error",
+                    "code": "forbidden",
+                    "message": "PC cannot reject pairing for another PC device_id.",
+                },
+            )
+            return True
+
+        async with self._lock:
+            pending = self.pending_first_pairings.pop((ctx.device_id, msg.request_id), None)
+            if pending is None or pending.apk_id != msg.apk_id:
+                await self.send_json(
+                    ctx,
+                    {
+                        "type": "error",
+                        "code": "no_matching_pairing_request",
+                        "message": "No matching active first_connection_pairing_request.",
+                    },
+                )
+                return True
+
+        if not pending.apk_ctx.closing:
+            await self.send_json(
+                pending.apk_ctx,
+                {
+                    "type": "first_connection_pairing_rejected",
+                    "request_id": msg.request_id,
+                    "apk_id": msg.apk_id,
+                    "pc_device_id": ctx.device_id,
+                    "reason": msg.reason,
+                },
+            )
         return True
 
     async def _on_device_status(self, ctx: ConnectionContext, data: dict[str, Any]) -> bool:
