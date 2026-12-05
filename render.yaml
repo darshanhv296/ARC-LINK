@@ -1,13 +1,13 @@
 services:
   - type: web
-    name: remote-296-relay
+    name: arc-link-296-relay
     runtime: python
     plan: starter
     buildCommand: pip install -r requirements.txt
     startCommand: python render_start.py
     healthCheckPath: /health
     disk:
-      name: remote-296-relay-data
+      name: arc-link-296-relay-data
       mountPath: /var/data
       sizeGB: 1
     envVars:
@@ -29,3 +29,5 @@ services:
         value: "65536"
       - key: RENDER_AUTH_REQUIRED
         value: "true"
+      - key: TEMP_CONNECTION_TTL_SEC
+        value: "300"
