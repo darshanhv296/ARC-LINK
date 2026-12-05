@@ -612,6 +612,7 @@ class PendingFirstConnectionPairing:
     apk_ctx: ConnectionContext
     created_at: float
     expires_at: float
+    was_authenticated: bool = False
 
 
 class RelayManager:
@@ -792,7 +793,9 @@ class RelayManager:
             )
             self._schedule_connection_close(ctx, "send_failed")
 
-    def compute_pc_status_payload(self, pc_record: DeviceRecord) -> dict[str, Any]:
+    def compute_pc_status_payload(
+        self, pc_record: DeviceRecord, paired: bool = False
+    ) -> dict[str, Any]:
         pc_ctx = self.pcs.get(pc_record.device_id)
         if pc_ctx is None:
             return {
@@ -802,6 +805,7 @@ class RelayManager:
                 "remote_enabled": False,
                 "busy": False,
                 "status": "offline",
+                "paired": bool(paired),
             }
         is_controlled = pc_record.device_id in self.active_sessions
         effective_busy = pc_ctx.busy or is_controlled
@@ -818,6 +822,7 @@ class RelayManager:
             "remote_enabled": pc_ctx.remote_enabled,
             "busy": effective_busy,
             "status": status,
+            "paired": bool(paired),
         }
 
     async def notify_paired_apks_of_pc(
@@ -826,7 +831,7 @@ class RelayManager:
         pc_rec = self.storage.get_device(pc_id)
         if pc_rec is None or pc_rec.revoked:
             return
-        status_obj = self.compute_pc_status_payload(pc_rec)
+        status_obj = self.compute_pc_status_payload(pc_rec, paired=True)
         msg: dict[str, Any] = {"type": "device_status", **status_obj}
         if event_reason:
             msg["reason"] = event_reason
@@ -840,7 +845,20 @@ class RelayManager:
         if not apk_ctx.device_id:
             return
         paired_pcs = self.storage.list_paired_pcs_for_apk(apk_ctx.device_id)
-        devices = [self.compute_pc_status_payload(pc) for pc in paired_pcs]
+        paired_ids = {pc.device_id for pc in paired_pcs}
+        devices = [self.compute_pc_status_payload(pc, paired=True) for pc in paired_pcs]
+
+        async with self._lock:
+            online_pcs = list(self.pcs.values())
+        for pc_ctx in online_pcs:
+            if not pc_ctx.authenticated or not pc_ctx.device_id or pc_ctx.device_id in paired_ids:
+                continue
+            pc_rec = self.storage.get_device(pc_ctx.device_id)
+            if pc_rec is None or pc_rec.revoked:
+                continue
+            devices.append(self.compute_pc_status_payload(pc_rec, paired=False))
+
+        devices.sort(key=lambda d: (not bool(d.get("paired")), str(d.get("device_name", "")), str(d.get("device_id", ""))))
         await self.send_json(apk_ctx, {"type": "device_list", "devices": devices})
 
     def _check_rate_limit(self, ctx: ConnectionContext) -> bool:
@@ -1527,7 +1545,7 @@ class RelayManager:
                 pc_rec = self.storage.get_device(pc_ctx.device_id)
                 if pc_rec is None or pc_rec.revoked:
                     continue
-                devices.append(self.compute_pc_status_payload(pc_rec))
+                devices.append(self.compute_pc_status_payload(pc_rec, paired=False))
             devices.sort(key=lambda d: (str(d.get("device_name", "")), str(d.get("device_id", ""))))
             await self.send_json(ctx, {"type": "device_list", "devices": devices})
         return True
@@ -1665,6 +1683,7 @@ class RelayManager:
                 apk_ctx=ctx,
                 created_at=now,
                 expires_at=now + self.config.pairing_code_ttl,
+                was_authenticated=bool(ctx.authenticated),
             )
 
         forward: dict[str, Any] = {
@@ -1770,31 +1789,58 @@ class RelayManager:
                 return True
 
             apk_ctx = pending.apk_ctx
-            if (
-                apk_ctx.closing
-                or apk_ctx not in self.connections
-                or apk_ctx.authenticated
-                or not apk_ctx.temp_connection_id
-                or self.temp_connections.get(apk_ctx.temp_connection_id) is not apk_ctx
-            ):
+            if apk_ctx.closing or apk_ctx not in self.connections:
                 await self.send_json(
                     ctx,
                     {
                         "type": "error",
                         "code": "apk_unavailable_or_already_authenticated",
-                        "message": "Originating Android connection is closed or already authenticated.",
+                        "message": "Originating Android connection is closed.",
                     },
                 )
                 return True
 
-            old_apk_ctx = self.apks.get(pending.apk_id)
-            self.temp_connections.pop(apk_ctx.temp_connection_id, None)
-            apk_ctx.authenticated = True
-            apk_ctx.device_id = pending.apk_id
-            apk_ctx.device_type = "apk"
-            apk_ctx.device_name = pending.apk_name
-            apk_ctx.public_key = pending.apk_public_key
-            self.apks[pending.apk_id] = apk_ctx
+            if pending.was_authenticated:
+                if (
+                    not apk_ctx.authenticated
+                    or apk_ctx.device_type != "apk"
+                    or apk_ctx.device_id != pending.apk_id
+                    or apk_ctx.public_key != pending.apk_public_key
+                    or self.apks.get(pending.apk_id) is not apk_ctx
+                ):
+                    await self.send_json(
+                        ctx,
+                        {
+                            "type": "error",
+                            "code": "apk_unavailable_or_already_authenticated",
+                            "message": "Authenticated Android connection is no longer active.",
+                        },
+                    )
+                    return True
+            else:
+                if (
+                    apk_ctx.authenticated
+                    or not apk_ctx.temp_connection_id
+                    or self.temp_connections.get(apk_ctx.temp_connection_id) is not apk_ctx
+                ):
+                    await self.send_json(
+                        ctx,
+                        {
+                            "type": "error",
+                            "code": "apk_unavailable_or_already_authenticated",
+                            "message": "Originating Android connection is closed or already authenticated.",
+                        },
+                    )
+                    return True
+
+                old_apk_ctx = self.apks.get(pending.apk_id)
+                self.temp_connections.pop(apk_ctx.temp_connection_id, None)
+                apk_ctx.authenticated = True
+                apk_ctx.device_id = pending.apk_id
+                apk_ctx.device_type = "apk"
+                apk_ctx.device_name = pending.apk_name
+                apk_ctx.public_key = pending.apk_public_key
+                self.apks[pending.apk_id] = apk_ctx
 
         if old_apk_ctx is not None and old_apk_ctx is not apk_ctx:
             try:
@@ -2004,7 +2050,7 @@ class RelayManager:
                 "status": "selected",
                 "pc_id": msg.pc_id,
                 "pc_public_key": pc_rec.public_key,
-                "device": self.compute_pc_status_payload(pc_rec),
+                "device": self.compute_pc_status_payload(pc_rec, paired=True),
             },
         )
         return True
