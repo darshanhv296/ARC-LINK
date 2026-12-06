@@ -84,9 +84,15 @@ class RelayConfig:
     auth_clock_skew_sec: int = _env_int("AUTH_CLOCK_SKEW_SEC", 120, minimum=10)
     rate_limit_window_sec: int = _env_int("RATE_LIMIT_WINDOW_SEC", 10, minimum=1)
     rate_limit_max_msgs: int = _env_int("RATE_LIMIT_MAX_MSGS", 120, minimum=10)
+    rate_limit_encrypted_max_msgs: int = _env_int("RATE_LIMIT_ENCRYPTED_MAX_MSGS", 2400, minimum=60)
+    rate_limit_heartbeat_max_msgs: int = _env_int("RATE_LIMIT_HEARTBEAT_MAX_MSGS", 60, minimum=10)
+    rate_limit_control_max_msgs: int = _env_int("RATE_LIMIT_CONTROL_MAX_MSGS", 300, minimum=20)
     pairing_fail_cooldown_sec: int = _env_int("PAIRING_FAIL_COOLDOWN_SEC", 60, minimum=5)
     send_queue_maxsize: int = _env_int(
-        "SEND_QUEUE_MAXSIZE", 128, minimum=16, maximum=4096
+        "SEND_QUEUE_MAXSIZE", 512, minimum=16, maximum=4096
+    )
+    control_queue_maxsize: int = _env_int(
+        "CONTROL_QUEUE_MAXSIZE", 256, minimum=16, maximum=4096
     )
     temp_connection_ttl_sec: int = _env_int(
         "TEMP_CONNECTION_TTL_SEC", 300, minimum=10, maximum=3600
@@ -110,9 +116,15 @@ class RelayConfig:
             auth_clock_skew_sec=_env_int("AUTH_CLOCK_SKEW_SEC", 120, minimum=10),
             rate_limit_window_sec=_env_int("RATE_LIMIT_WINDOW_SEC", 10, minimum=1),
             rate_limit_max_msgs=_env_int("RATE_LIMIT_MAX_MSGS", 120, minimum=10),
+            rate_limit_encrypted_max_msgs=_env_int("RATE_LIMIT_ENCRYPTED_MAX_MSGS", 2400, minimum=60),
+            rate_limit_heartbeat_max_msgs=_env_int("RATE_LIMIT_HEARTBEAT_MAX_MSGS", 60, minimum=10),
+            rate_limit_control_max_msgs=_env_int("RATE_LIMIT_CONTROL_MAX_MSGS", 300, minimum=20),
             pairing_fail_cooldown_sec=_env_int("PAIRING_FAIL_COOLDOWN_SEC", 60, minimum=5),
             send_queue_maxsize=_env_int(
-                "SEND_QUEUE_MAXSIZE", 128, minimum=16, maximum=4096
+                "SEND_QUEUE_MAXSIZE", 512, minimum=16, maximum=4096
+            ),
+            control_queue_maxsize=_env_int(
+                "CONTROL_QUEUE_MAXSIZE", 256, minimum=16, maximum=4096
             ),
             temp_connection_ttl_sec=_env_int(
                 "TEMP_CONNECTION_TTL_SEC", 300, minimum=10, maximum=3600
@@ -582,6 +594,9 @@ class ConnectionContext:
     busy: bool = False
     selected_pc_id: str | None = None
     msg_timestamps: deque[float] = field(default_factory=deque)
+    category_timestamps: dict[str, deque[float]] = field(default_factory=lambda: defaultdict(deque))
+    control_send_queue: asyncio.Queue[dict[str, Any]] | None = None
+    wakeup_event: asyncio.Event | None = None
     closing: bool = False
     disconnect_task: asyncio.Task[None] | None = None
     temp_connection_id: str = ""
@@ -722,14 +737,32 @@ class RelayManager:
             await asyncio.sleep(0.05)
             await self._close_connection(ctx, reason="temp_connection_expired", code=4008)
 
+    PRIORITY_CONTROL_TYPES = frozenset(
+        {"auth_challenge", "register_pc", "register_apk", "heartbeat", "error"}
+    )
+    SPILLOVER_CONTROL_TYPES = frozenset(
+        {"disconnect", "device_status", "connect_request", "connect_accepted", "connect_rejected"}
+    )
+
     async def send_json(self, ctx: ConnectionContext, payload: dict[str, Any]) -> None:
         if ctx.closing:
             return
+        mtype = payload.get("type")
+        use_control_lane = mtype in self.PRIORITY_CONTROL_TYPES or (
+            mtype in self.SPILLOVER_CONTROL_TYPES and ctx.send_queue.full()
+        )
+        target_queue = ctx.send_queue
+        if use_control_lane:
+            if ctx.control_send_queue is None:
+                ctx.control_send_queue = asyncio.Queue(maxsize=self.config.control_queue_maxsize)
+            target_queue = ctx.control_send_queue
         try:
             await asyncio.wait_for(
-                ctx.send_queue.put(payload),
+                target_queue.put(payload),
                 timeout=self.SEND_QUEUE_PUT_TIMEOUT_SEC,
             )
+            if ctx.wakeup_event is not None:
+                ctx.wakeup_event.set()
         except asyncio.TimeoutError:
             logger.error(
                 "Send queue remained full for device=%s; closing connection",
@@ -771,9 +804,26 @@ class RelayManager:
         await self.handle_disconnect(ctx, reason=reason)
 
     async def sender_worker(self, ctx: ConnectionContext) -> None:
+        if ctx.control_send_queue is None:
+            ctx.control_send_queue = asyncio.Queue(maxsize=self.config.control_queue_maxsize)
+        if ctx.wakeup_event is None:
+            ctx.wakeup_event = asyncio.Event()
         try:
             while True:
-                msg = await ctx.send_queue.get()
+                msg: dict[str, Any] | None = None
+                from_queue: asyncio.Queue[dict[str, Any]] | None = None
+                try:
+                    msg = ctx.control_send_queue.get_nowait()
+                    from_queue = ctx.control_send_queue
+                except asyncio.QueueEmpty:
+                    try:
+                        msg = ctx.send_queue.get_nowait()
+                        from_queue = ctx.send_queue
+                    except asyncio.QueueEmpty:
+                        ctx.wakeup_event.clear()
+                        if ctx.control_send_queue.empty() and ctx.send_queue.empty():
+                            await ctx.wakeup_event.wait()
+                        continue
                 try:
                     await asyncio.wait_for(
                         ctx.websocket.send_text(
@@ -782,7 +832,8 @@ class RelayManager:
                         timeout=self.WEBSOCKET_SEND_TIMEOUT_SEC,
                     )
                 finally:
-                    ctx.send_queue.task_done()
+                    assert from_queue is not None
+                    from_queue.task_done()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -861,14 +912,26 @@ class RelayManager:
         devices.sort(key=lambda d: (not bool(d.get("paired")), str(d.get("device_name", "")), str(d.get("device_id", ""))))
         await self.send_json(apk_ctx, {"type": "device_list", "devices": devices})
 
-    def _check_rate_limit(self, ctx: ConnectionContext) -> bool:
+    def _check_rate_limit(self, ctx: ConnectionContext, category: str = "unauthenticated") -> bool:
         now = self.now()
         cutoff = now - self.config.rate_limit_window_sec
-        while ctx.msg_timestamps and ctx.msg_timestamps[0] < cutoff:
-            ctx.msg_timestamps.popleft()
-        if len(ctx.msg_timestamps) >= self.config.rate_limit_max_msgs:
+        if category == "unauthenticated":
+            dq = ctx.msg_timestamps
+            limit = self.config.rate_limit_max_msgs
+        elif category == "encrypted":
+            dq = ctx.category_timestamps["encrypted"]
+            limit = self.config.rate_limit_encrypted_max_msgs
+        elif category == "heartbeat":
+            dq = ctx.category_timestamps["heartbeat"]
+            limit = self.config.rate_limit_heartbeat_max_msgs
+        else:
+            dq = ctx.category_timestamps["control"]
+            limit = self.config.rate_limit_control_max_msgs
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
             return False
-        ctx.msg_timestamps.append(now)
+        dq.append(now)
         return True
 
     async def handle_connect(self, websocket: WebSocket) -> ConnectionContext:
@@ -1009,7 +1072,7 @@ class RelayManager:
 
         ctx.last_seen = self.now()
 
-        if not self._check_rate_limit(ctx):
+        if not ctx.authenticated and not self._check_rate_limit(ctx, category="unauthenticated"):
             await self.send_json(
                 ctx,
                 {
@@ -1045,6 +1108,23 @@ class RelayManager:
             return True
 
         msg_type = data["type"]
+
+        if ctx.authenticated:
+            rate_cat = (
+                "encrypted"
+                if msg_type == "encrypted_message"
+                else ("heartbeat" if msg_type == "heartbeat" else "control")
+            )
+            if not self._check_rate_limit(ctx, category=rate_cat):
+                await self.send_json(
+                    ctx,
+                    {
+                        "type": "error",
+                        "code": "rate_limited",
+                        "message": "Message rate limit exceeded.",
+                    },
+                )
+                return True
 
         # Unauthenticated temporary connections may only register, heartbeat, discover PCs, or request first-connection pairing
         if not ctx.authenticated and msg_type not in {
@@ -1271,8 +1351,16 @@ class RelayManager:
             return False
 
         old_ctx: ConnectionContext | None = None
+        notify_pc_ids: list[str] = []
         async with self._lock:
             old_ctx = self.apks.get(msg.device_id)
+            if old_ctx is not None and old_ctx is not ctx:
+                old_ctx.closing = True
+                for p in [p for p, a in self.pending_connects.items() if a == msg.device_id]:
+                    self.pending_connects.pop(p, None)
+                for p in [p for p, a in self.active_sessions.items() if a == msg.device_id]:
+                    self.active_sessions.pop(p, None)
+                    notify_pc_ids.append(p)
             if ctx.temp_connection_id:
                 self.temp_connections.pop(ctx.temp_connection_id, None)
             ctx.authenticated = True
@@ -1281,13 +1369,6 @@ class RelayManager:
             ctx.device_name = msg.device_name.strip()
             ctx.public_key = msg.public_key
             self.apks[msg.device_id] = ctx
-
-        if old_ctx is not None and old_ctx is not ctx:
-            try:
-                await old_ctx.websocket.close(code=4009, reason="replaced_by_new_connection")
-            except Exception:
-                pass
-            await self.handle_disconnect(old_ctx, reason="replaced_by_new_connection")
 
         await self.send_json(
             ctx,
@@ -1299,6 +1380,24 @@ class RelayManager:
             },
         )
         await self.send_device_list_to_apk(ctx)
+
+        if old_ctx is not None and old_ctx is not ctx:
+            try:
+                await old_ctx.websocket.close(code=4009, reason="replaced_by_new_connection")
+            except Exception:
+                pass
+            await self.handle_disconnect(old_ctx, reason="replaced_by_new_connection")
+            for pc_id in notify_pc_ids:
+                if pc_id in self.pcs:
+                    await self.send_json(
+                        self.pcs[pc_id],
+                        {
+                            "type": "disconnect",
+                            "device_id": msg.device_id,
+                            "reason": "replaced_by_new_connection",
+                        },
+                    )
+                await self.notify_paired_apks_of_pc(pc_id, event_reason="replaced_by_new_connection")
         return True
 
     async def _on_pairing_request(self, ctx: ConnectionContext, data: dict[str, Any]) -> bool:
@@ -1767,6 +1866,7 @@ class RelayManager:
 
         now = self.now()
         old_apk_ctx: ConnectionContext | None = None
+        notify_pc_ids: list[str] = []
         trusted_pc_pub = ctx.public_key
         async with self._lock:
             pending = self.pending_first_pairings.pop((ctx.device_id, msg.request_id), None)
@@ -1834,6 +1934,13 @@ class RelayManager:
                     return True
 
                 old_apk_ctx = self.apks.get(pending.apk_id)
+                if old_apk_ctx is not None and old_apk_ctx is not apk_ctx:
+                    old_apk_ctx.closing = True
+                    for p in [p for p, a in self.pending_connects.items() if a == pending.apk_id]:
+                        self.pending_connects.pop(p, None)
+                    for p in [p for p, a in self.active_sessions.items() if a == pending.apk_id]:
+                        self.active_sessions.pop(p, None)
+                        notify_pc_ids.append(p)
                 self.temp_connections.pop(apk_ctx.temp_connection_id, None)
                 apk_ctx.authenticated = True
                 apk_ctx.device_id = pending.apk_id
@@ -1848,6 +1955,17 @@ class RelayManager:
             except Exception:
                 pass
             await self.handle_disconnect(old_apk_ctx, reason="replaced_by_new_connection")
+            for pc_id in notify_pc_ids:
+                if pc_id in self.pcs:
+                    await self.send_json(
+                        self.pcs[pc_id],
+                        {
+                            "type": "disconnect",
+                            "device_id": pending.apk_id,
+                            "reason": "replaced_by_new_connection",
+                        },
+                    )
+                await self.notify_paired_apks_of_pc(pc_id, event_reason="replaced_by_new_connection")
 
         self.storage.upsert_device(
             device_id=pending.apk_id,
